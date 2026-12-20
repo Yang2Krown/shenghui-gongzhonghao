@@ -1,7 +1,4 @@
-"""X (Twitter) adapter —— 走 twitterapi.io HTTP API，国内服务器直连可用（无需代理/cookie）。
-
-替代旧的 playwright_x_adapter：国内服务器访问不了 x.com，twitterapi.io 在墙外代抓、
-转发普通 HTTPS 接口给我们，所以腾讯大陆机器能直接用。
+"""X (Twitter) 账号和关键词采集，使用 HTTP API，无需浏览器。
 
 两种模式（和 sogou_wechat 一样，靠"有没有配 keywords"区分，共用一个 adapter）：
 - 账号订阅：源挂了 accounts、未配 keywords → 逐个博主调 /twitter/user/last_tweets
@@ -10,15 +7,16 @@
 关键设计：推文正文(text)整条存进 RawInfo.content。服务器被墙，后续写公众号正文时
 只能从库里读，不可能再回 x.com 取——所以采集时必须把原文落库。
 
-API key：os.getenv("TWITTERAPI_IO_KEY")，值放 .env(本地) / .env.production(服务器)，
-按用户要求不进 config.py。
+在 .env 或 .env.production 中设置 X_READ_PROVIDER=blipbird 和 BLIPBIRD_API_KEY
+可启用付费读取。每个账号或关键词取一页，按本地截断和过滤前的结果计费。
+未选择时仍使用已停服的 TwitterAPI.io 和 TWITTERAPI_IO_KEY。
 
 SourceRegistry.fetch_config:
 - keywords: List[str]         配了→关键词模式；不配→账号模式
 - query_type: "Latest"|"Top" 关键词模式排序，默认 Latest
-- limit: int                 每个账号/关键词最多取多少条（默认 20，=API 一页）
+- limit: int                 每个账号/关键词最多取多少条（默认 20，本地截断）
 - include_replies: bool      账号模式是否带回复，默认 False
-- concurrency: int           并发请求数，默认 3（别一次性把 58 个号炸出去）
+- concurrency: int           并发请求数，默认 1（别一次性把 58 个号炸出去）
 - rotate_batch: int          每次只处理一小批（账号或关键词），按时间片轮转；防一次发太多
 - rotate_period_sec: int     轮转周期，默认 1800
 """
@@ -44,15 +42,25 @@ logger = logging.getLogger(__name__)
 # ponytail: 故意绕开 config.py —— key 只活在 .env / .env.production，不进代码仓库的 settings
 load_dotenv(Path(__file__).resolve().parents[4] / ".env")
 
-API_BASE = "https://api.twitterapi.io"
+PROVIDERS = {
+    "twitterapi": ("https://api.twitterapi.io", "TWITTERAPI_IO_KEY"),
+    "blipbird": ("https://api.blipbird.com", "BLIPBIRD_API_KEY"),
+}
 
 
 class TwitterApiCreditsExhausted(RuntimeError):
-    """twitterapi.io 余额不足；同一轮后续请求应立即停止。"""
+    """X 读取余额不足，同一轮后续请求应立即停止。"""
 
 
-def _api_key() -> str:
-    return (os.getenv("TWITTERAPI_IO_KEY") or "").strip()
+def _connection() -> Tuple[str, str]:
+    selected = PROVIDERS.get(os.getenv("X_READ_PROVIDER", "twitterapi"))
+    if not selected:
+        raise ValueError("X_READ_PROVIDER 仅支持 twitterapi 或 blipbird")
+    origin, variable = selected
+    key = os.getenv(variable, "").strip()
+    if not key:
+        raise ValueError(f"{variable} 未配置")
+    return origin, key
 
 
 def _parse_created_at(s: Optional[str]) -> Optional[datetime]:
@@ -127,8 +135,10 @@ class XTwitterApiAdapter(SourceAdapter):
     TIMEOUT = 25
 
     async def health_check(self) -> AdapterHealth:
-        if not _api_key():
-            return AdapterHealth(ok=False, reason="TWITTERAPI_IO_KEY 未配置")
+        try:
+            _connection()
+        except ValueError as exc:
+            return AdapterHealth(ok=False, reason=str(exc))
         return AdapterHealth(ok=True)
 
     async def fetch(
@@ -138,9 +148,10 @@ class XTwitterApiAdapter(SourceAdapter):
         accounts: Optional[List[SourceAccount]] = None,
         since: Optional[datetime] = None,
     ) -> List[FetchedItem]:
-        key = _api_key()
-        if not key:
-            logger.error(f"[{source.platform}] TWITTERAPI_IO_KEY 未配置，跳过 X 抓取")
+        try:
+            origin, key = _connection()
+        except ValueError as exc:
+            logger.error("[%s] %s，跳过 X 抓取", source.platform, exc)
             return []
 
         cfg = source.fetch_config or {}
@@ -169,7 +180,9 @@ class XTwitterApiAdapter(SourceAdapter):
 
         sem = asyncio.Semaphore(concurrency)
         credits_exhausted = asyncio.Event()
-        async with httpx.AsyncClient(timeout=self.TIMEOUT, headers={"x-api-key": key}) as client:
+        async with httpx.AsyncClient(
+            base_url=origin, headers={"x-api-key": key}, timeout=self.TIMEOUT, follow_redirects=False,
+        ) as client:
             async def _one(unit: Tuple[str, str, Optional[int]]) -> List[FetchedItem]:
                 kind, value, acc_id = unit
                 if credits_exhausted.is_set():
@@ -206,13 +219,13 @@ class XTwitterApiAdapter(SourceAdapter):
 
         if billing_error is not None:
             source.auth_status = "expired"
-            logger.error("[%s] twitterapi.io 余额不足，已停止本轮剩余请求", source.platform)
+            logger.error("[%s] X 读取余额不足，已停止本轮剩余请求", source.platform)
             raise billing_error
 
         source.auth_status = "ok"
 
         logger.info(
-            f"[{source.platform}] X(twitterapi) 抓回 {len(items)} 条"
+            f"[{source.platform}] X 抓回 {len(items)} 条"
             f"（{'关键词' if keywords else '账号'}模式，单元 {len(units)} 个）"
         )
         return items
@@ -277,7 +290,7 @@ class XTwitterApiAdapter(SourceAdapter):
         """
         for attempt in (1, 2):
             try:
-                resp = await client.get(API_BASE + path, params=params)
+                resp = await client.get(path, params=params)
                 if resp.status_code == 429 and attempt == 1:
                     logger.info(f"[{platform}] {path} {label!r} 429 限速，6s 后重试")
                     await asyncio.sleep(6)
@@ -285,7 +298,7 @@ class XTwitterApiAdapter(SourceAdapter):
                 if resp.status_code == 402:
                     body = resp.text[:300]
                     raise TwitterApiCreditsExhausted(
-                        f"twitterapi.io 余额不足（HTTP 402）: {body}"
+                        f"X 读取余额不足（HTTP 402）: {body}"
                     )
                 if resp.status_code != 200:
                     logger.warning(f"[{platform}] {path} {label!r} HTTP {resp.status_code}: {resp.text[:200]}")
